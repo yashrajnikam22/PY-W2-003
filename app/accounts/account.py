@@ -1,8 +1,8 @@
 from decimal import Decimal
 
 class Account:
-    def __init__(self, account_no, customer_id, balance = 0):
-        self.account_no = account_no
+    def __init__(self, account_number, customer_id, balance = 0):
+        self.account_number = account_number
         self.customer_id = customer_id
         self.balance = Decimal(str(balance))
         self.status = "Active"
