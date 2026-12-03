@@ -7,7 +7,7 @@ class Transaction:
         self.transaction_id = str(uuid4())
         self.amount = Decimal(str(amount))
 
-        if not self.amount.is_finite or self.amount <= 0:
+        if not self.amount.is_finite() or self.amount <= 0:
             raise ValueError("Transaction amount must be positive.")
 
         self.transaction_type = transaction_type.upper()
