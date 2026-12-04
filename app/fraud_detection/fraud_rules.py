@@ -1,0 +1,17 @@
+from decimal import Decimal
+
+LARGE_TRANSACTION_LIMIT = Decimal("10000")
+
+MAX_TRANSACTIONS = 5
+TIME_WINDOW_MINUTES = 10
+
+MAX_FAILED_TRANSACTIONS = 3
+
+RISK_LEVELS = {
+    "LOW": 0,
+    "MEDIUM": 1,
+    "HIGH": 2,
+    "CRITICAL": 3
+}
+
+BLOCK_RISK_LEVELS = {"HIGH", "CRITICAL"}
