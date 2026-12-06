@@ -1,7 +1,5 @@
 from decimal import Decimal
-from app.transactions.transaction import DepositTransaction,WithdrawalTransaction,TransferTransaction
-from app.accounts.account_manager import AccountManager
-from app.transactions.transaction_manager import TransactionManager
+from database.connection import get_connection
 from app.fraud_detection.risk_analyzer import RiskAnalyzer
 from app.fraud_detection.fraud_rules import BLOCK_RISK_LEVELS
 
@@ -12,129 +10,301 @@ class TransactionExecutor:
         self.risk_analyzer = RiskAnalyzer()
 
     def execute_deposit(self, transaction):
-        
-        if transaction.status != "PENDING":
-            raise ValueError("Transaction has already been processed.")
-        try:
-            risk_result = self.risk_analyzer.analyze_transaction(transaction,self.transaction_manager.get_all_transactions())
-
-            transaction.risk_score = risk_result["risk_score"]
-            transaction.risk_level = risk_result["risk_level"]
-            transaction.fraud_reasons = risk_result["reasons"]
-
-            if transaction.risk_level in BLOCK_RISK_LEVELS:
-                raise ValueError(
-                    f"Transaction blocked due to {transaction.risk_level} risk."
-                )
-
-            account = self.account_manager.get_account(transaction.destination_account)
-
-            if account is None:
-                raise ValueError("Destination account not found.")
-
-            if account.status != "Active":
-                raise ValueError("Destination account is not active.")
-
-            account.deposit(transaction.amount)
-
-            transaction.status = "COMPLETED"
-            self.transaction_manager.add_transaction(transaction)
-
-            return transaction
-
-        except Exception:
-            transaction.status = "FAILED"
-            self.transaction_manager.add_transaction(transaction)
-            raise
+        return self._execute(transaction, "DEPOSIT")
 
     def execute_withdrawal(self, transaction):
-        
+        return self._execute(transaction, "WITHDRAWAL")
+
+    def execute_transfer(self, transaction):
+        return self._execute(transaction, "TRANSFER")
+
+    def _execute(self, transaction, expected_type):
         if transaction.status != "PENDING":
             raise ValueError("Transaction has already been processed.")
-        try:
-            risk_result = self.risk_analyzer.analyze_transaction(transaction,self.transaction_manager.get_all_transactions())
 
-            transaction.risk_score = risk_result["risk_score"]
-            transaction.risk_level = risk_result["risk_level"]
-            transaction.fraud_reasons = risk_result["reasons"]
+        if transaction.transaction_type.upper() != expected_type:
+            raise ValueError(
+                f"Expected {expected_type} transaction."
+            )
+
+        try:
+            self._analyze_risk(transaction)
 
             if transaction.risk_level in BLOCK_RISK_LEVELS:
                 raise ValueError(
-                    f"Transaction blocked due to {transaction.risk_level} risk."
+                    f"Transaction blocked due to "
+                    f"{transaction.risk_level} risk."
                 )
-            
-            account = self.account_manager.get_account(transaction.source_account)
+
+            database_enabled = (
+                self.account_manager.account_repository is not None
+                and self.transaction_manager.transaction_repository is not None
+            )
+
+            if database_enabled:
+                self._execute_database_transaction(transaction)
+            else:
+                self._execute_memory_transaction(transaction)
+
+            transaction.status = "COMPLETED"
+            return transaction
+
+        except Exception:
+            transaction.status = "FAILED"
+            self._record_failed_transaction(transaction)
+            raise
+
+    def _analyze_risk(self, transaction):
+        risk_result = self.risk_analyzer.analyze_transaction(
+            transaction,
+            self.transaction_manager.get_all_transactions()
+        )
+
+        transaction.risk_score = risk_result["risk_score"]
+        transaction.risk_level = risk_result["risk_level"]
+        transaction.fraud_reasons = risk_result["reasons"]
+
+    def _execute_database_transaction(self, transaction):
+        amount = Decimal(str(transaction.amount))
+
+        if not amount.is_finite() or amount <= 0:
+            raise ValueError("Transaction amount must be positive and finite.")
+
+        account_numbers = []
+
+        if transaction.source_account:
+            account_numbers.append(transaction.source_account)
+
+        if transaction.destination_account:
+            account_numbers.append(transaction.destination_account)
+
+        if (
+            transaction.transaction_type == "TRANSFER"
+            and transaction.source_account == transaction.destination_account
+        ):
+            raise ValueError("Cannot transfer to the same account.")
+
+        new_balances = {}
+
+        connection = get_connection()
+
+        try:
+            with connection:
+                with connection.cursor() as cursor:
+                    locked_accounts = {}
+
+                    for account_number in sorted(set(account_numbers)):
+                        cursor.execute(
+                            """
+                            SELECT account_number, balance, status
+                            FROM accounts
+                            WHERE account_number = %s
+                            FOR UPDATE;
+                            """,
+                            (account_number,)
+                        )
+
+                        row = cursor.fetchone()
+
+                        if row is None:
+                            raise ValueError(
+                                f"Account {account_number} not found."
+                            )
+
+                        locked_accounts[row[0]] = {
+                            "balance": Decimal(str(row[1])),
+                            "status": row[2]
+                        }
+
+                    for account_number, account_data in locked_accounts.items():
+                        if account_data["status"] != "Active":
+                            raise ValueError(
+                                f"Account {account_number} is not active."
+                            )
+
+                    transaction_type = transaction.transaction_type.upper()
+
+                    if transaction_type == "DEPOSIT":
+                        destination = transaction.destination_account
+
+                        if not destination:
+                            raise ValueError(
+                                "Destination account is required for deposit."
+                            )
+
+                        new_balances[destination] = (
+                            locked_accounts[destination]["balance"] + amount
+                        )
+
+                    elif transaction_type == "WITHDRAWAL":
+                        source = transaction.source_account
+
+                        if not source:
+                            raise ValueError(
+                                "Source account is required for withdrawal."
+                            )
+
+                        current_balance = locked_accounts[source]["balance"]
+
+                        if amount > current_balance:
+                            raise ValueError("Insufficient balance!")
+
+                        new_balances[source] = current_balance - amount
+
+                    elif transaction_type == "TRANSFER":
+                        source = transaction.source_account
+                        destination = transaction.destination_account
+
+                        if not source or not destination:
+                            raise ValueError(
+                                "Source and destination accounts are required."
+                            )
+
+                        source_balance = locked_accounts[source]["balance"]
+
+                        if amount > source_balance:
+                            raise ValueError("Insufficient balance!")
+
+                        new_balances[source] = source_balance - amount
+                        new_balances[destination] = (
+                            locked_accounts[destination]["balance"] + amount
+                        )
+
+                    else:
+                        raise ValueError("Unsupported transaction type.")
+
+                    for account_number, balance in new_balances.items():
+                        cursor.execute(
+                            """
+                            UPDATE accounts
+                            SET balance = %s
+                            WHERE account_number = %s;
+                            """,
+                            (balance, account_number)
+                        )
+
+                    cursor.execute(
+                        """
+                        INSERT INTO transactions (
+                            transaction_id,
+                            amount,
+                            transaction_type,
+                            source_account,
+                            destination_account,
+                            timestamp,
+                            status,
+                            risk_score,
+                            risk_level,
+                            fraud_reasons
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                        """,
+                        (
+                            transaction.transaction_id,
+                            amount,
+                            transaction_type,
+                            transaction.source_account,
+                            transaction.destination_account,
+                            transaction.timestamp,
+                            "COMPLETED",
+                            transaction.risk_score,
+                            transaction.risk_level,
+                            transaction.fraud_reasons
+                        )
+                    )
+
+            for account_number, balance in new_balances.items():
+                account = self.account_manager.get_account(account_number)
+
+                if account is not None:
+                    account.balance = balance
+
+            self.transaction_manager.transactions[
+                transaction.transaction_id
+            ] = transaction
+
+        finally:
+            connection.close()
+
+    def _execute_memory_transaction(self, transaction):
+        amount = Decimal(str(transaction.amount))
+
+        if not amount.is_finite() or amount <= 0:
+            raise ValueError("Transaction amount must be positive and finite.")
+
+        transaction_type = transaction.transaction_type.upper()
+
+        if transaction_type == "DEPOSIT":
+            account = self.account_manager.get_account(
+                transaction.destination_account
+            )
+
+            if account is None:
+                raise ValueError("Destination account not found.")
+
+            account.deposit(amount)
+
+        elif transaction_type == "WITHDRAWAL":
+            account = self.account_manager.get_account(
+                transaction.source_account
+            )
 
             if account is None:
                 raise ValueError("Source account not found.")
 
-            if account.status != "Active":
-                raise ValueError("Source account is not active.")
+            account.withdraw(amount)
 
-            account.withdraw(transaction.amount)
-            transaction.status = "COMPLETED"
+        elif transaction_type == "TRANSFER":
+            source = self.account_manager.get_account(
+                transaction.source_account
+            )
+            destination = self.account_manager.get_account(
+                transaction.destination_account
+            )
 
-            self.transaction_manager.add_transaction(transaction)
-
-            return transaction
-
-        except Exception:
-            transaction.status = "FAILED"
-            self.transaction_manager.add_transaction(transaction)
-            raise
-
-    def execute_transfer(self, transaction):
-        
-        if transaction.status != "PENDING":
-            raise ValueError("Transaction has already been processed.")
-        try:
-            risk_result = self.risk_analyzer.analyze_transaction(transaction,self.transaction_manager.get_all_transactions())
-
-            transaction.risk_score = risk_result["risk_score"]
-            transaction.risk_level = risk_result["risk_level"]
-            transaction.fraud_reasons = risk_result["reasons"]
-
-            if transaction.risk_level in BLOCK_RISK_LEVELS:
-                raise ValueError(
-                    f"Transaction blocked due to {transaction.risk_level} risk."
-                )
-
-            source_account = self.account_manager.get_account(transaction.source_account)
-            destination_account = self.account_manager.get_account(transaction.destination_account)
-
-            if source_account is None:
+            if source is None:
                 raise ValueError("Source account not found.")
 
-            if destination_account is None:
+            if destination is None:
                 raise ValueError("Destination account not found.")
 
-            if source_account.account_number == destination_account.account_number:
+            if source.account_number == destination.account_number:
                 raise ValueError("Cannot transfer to the same account.")
 
-            if source_account.status != "Active":
-                raise ValueError("Source account is not active.")
-
-            if destination_account.status != "Active":
-                raise ValueError("Destination account is not active.")
-
-            if transaction.amount > source_account.balance:
-                raise ValueError("Insufficient balance!")
-
-            source_account.withdraw(transaction.amount)
+            source.withdraw(amount)
 
             try:
-                destination_account.deposit(transaction.amount)
+                destination.deposit(amount)
             except Exception:
-                source_account.deposit(transaction.amount)
+                source.deposit(amount)
                 raise
-            
-            transaction.status = "COMPLETED"
 
-            self.transaction_manager.add_transaction(transaction)
+        else:
+            raise ValueError("Unsupported transaction type.")
 
-            return transaction
+        transaction.status = "COMPLETED"
+        self.transaction_manager.add_transaction(transaction)
+
+    def _record_failed_transaction(self, transaction):
+        try:
+            repository = self.transaction_manager.transaction_repository
+
+            if repository is not None:
+                existing = repository.get_transaction(
+                    transaction.transaction_id
+                )
+
+                if existing is None:
+                    repository.add_transaction(transaction)
+                else:
+                    repository.update_transaction(transaction)
+
+            else:
+                self.transaction_manager.add_transaction(transaction)
+
+            self.transaction_manager.transactions[
+                transaction.transaction_id
+            ] = transaction
 
         except Exception:
-            transaction.status = "FAILED"
-            self.transaction_manager.add_transaction(transaction)
-            raise
+            pass

@@ -1,3 +1,13 @@
 test_account_manager.py
 test_fraud_detector.py
 test_risk_analyzer.py
+.env
+test_db_connection.py
+test_customer_repository.py
+test_account_repository.py
+test_transaction_repository.py
+test_customer_manager_db.py
+test_manager_integration.py
+test_atomic_transactions.py
+test_transaction_rollback.py
+test_concurrent_transactions.py
