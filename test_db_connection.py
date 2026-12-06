@@ -1,0 +1,3 @@
+from database.connection import test_database_connection
+
+test_database_connection()
