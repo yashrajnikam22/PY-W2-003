@@ -1,5 +1,6 @@
 from itsdangerous import URLSafeTimedSerializer
 from werkzeug.security import check_password_hash
+from werkzeug.security import check_password_hash, generate_password_hash
 
 class AuthService:
 
@@ -48,3 +49,20 @@ class AuthService:
             )
         except Exception:
             return None
+
+    def register(self, customer_manager, auth_repository, customer):
+        customer_id = customer_manager.add_customer(customer)
+
+        if not customer_id:
+            raise ValueError("Customer registration failed.")
+
+        user_id = auth_repository.create_user(
+            customer_id,
+            customer.password
+        )
+
+        return {
+            "user_id": user_id,
+            "customer_id": customer_id,
+            "message": "Registration successful."
+        }

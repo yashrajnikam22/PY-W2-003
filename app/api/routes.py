@@ -4,6 +4,9 @@ from flask import Blueprint,request,jsonify,current_app,g
 from app.transactions.transaction import DepositTransaction,WithdrawalTransaction,TransferTransaction
 from app.api.validators import validate_amount,validate_account_number,validate_json_request
 from app.api.security import require_auth,require_admin
+from uuid import uuid4
+from app.customers.customer import Customer
+
 
 api = Blueprint("api", __name__, url_prefix="/api")
 def get_services():
@@ -106,10 +109,89 @@ def login():
             "message": "Invalid credentials or inactive account."
         }), 401
 
-    return jsonify({
-        "status": "success",
-        "data": result
-    }), 200
+    @api.route("/auth/register", methods=["POST"])
+    def register():
+
+        data = request.get_json(silent=True)
+
+        if not isinstance(data, dict):
+            return jsonify({
+                "status": "error",
+                "message": "Request body must be a JSON object."
+            }), 400
+
+    required_fields = [
+        "name",
+        "email",
+        "phone",
+        "password"
+    ]
+
+    missing_fields = [
+        field for field in required_fields
+        if not data.get(field)
+    ]
+
+    if missing_fields:
+        return jsonify({
+            "status": "error",
+            "message": f"Missing required fields: {', '.join(missing_fields)}"
+        }), 400
+
+    name = data["name"].strip()
+    email = data["email"].strip().lower()
+    phone = data["phone"].strip()
+    password = data["password"]
+
+    if len(password) < 8:
+        return jsonify({
+            "status": "error",
+            "message": "Password must contain at least 8 characters."
+        }), 400
+
+    customer_id = str(uuid4())
+
+    customer = Customer(
+        customer_id,
+        name,
+        email,
+        phone
+    )
+
+    services = get_services()
+
+    try:
+        customer_added = services["customer_manager"].add_customer(customer)
+
+        if not customer_added:
+            return jsonify({
+                "status": "error",
+                "message": "Customer registration failed."
+            }), 400
+
+        user_id = current_app.config["AUTH_SERVICE"].auth_repository.create_user(
+            customer_id,
+            password
+        )
+
+        return jsonify({
+            "status": "success",
+            "message": "Registration successful.",
+            "data": {
+                "customer_id": customer_id,
+                "user_id": user_id,
+                "email": email
+            }
+        }), 201
+
+    except Exception:
+        current_app.logger.exception("Customer registration failed.")
+
+        return jsonify({
+            "status": "error",
+            "message": "Registration could not be completed."
+        }), 500
+
 
 @api.route("/accounts/<account_number>", methods=["GET"])
 @require_auth

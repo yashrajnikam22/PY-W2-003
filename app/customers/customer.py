@@ -1,4 +1,3 @@
-
 class Customer:
 
     def __init__(self, customer_id, name, email, phone):
